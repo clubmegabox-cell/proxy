@@ -1,68 +1,63 @@
 """
 Mi Proxy - Reverse proxy para streams de video
-Uso: http://localhost:8080/proxy?url=https://cdn.example.com/video.m3u8?key=X
+Uso: https://miniseries.up.railway.app/proxy?url=https://cdn.example.com/video.m3u8
 """
 from flask import Flask, request, Response, abort
 import requests
-import re
-from urllib.parse import unquote
+import os
+from urllib.parse import unquote, urljoin
 
 app = Flask(__name__)
 
 # ── Configuracion ─────────────────────────────────────────────────────────────
-PORT        = 8080
-HOST        = "0.0.0.0"   # 0.0.0.0 = accesible en red local, 127.0.0.1 = solo local
-MAX_SIZE_MB = 50           # tamano maximo de respuesta en MB
-TIMEOUT     = 20           # segundos de timeout por peticion
+PORT        = int(os.environ.get("PORT", 8080))
+HOST        = "0.0.0.0"
+MAX_SIZE_MB = 50
+TIMEOUT     = 25
+
+# Dominio publico (Railway inyecta RAILWAY_PUBLIC_DOMAIN automaticamente)
+PUBLIC_DOMAIN = os.environ.get("RAILWAY_PUBLIC_DOMAIN", f"localhost:{PORT}")
+PROXY_BASE    = f"https://{PUBLIC_DOMAIN}/proxy?url="
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
       "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
-# Dominios permitidos (whitelist) - agrega los que necesites
+# Dominios CDN permitidos
 ALLOWED_DOMAINS = [
     "goodreels.com",
-    "farsunpteltd.com",
-    "farsunpteltd.net",
-    "flickreels.net",
-    "flickreels.com",
+    "farsunpteltd.com", "farsunpteltd.net",
+    "flickreels.net", "flickreels.com",
     "crazymaplestudios.com",
-    "dramaboxdb.com",
-    "dramabos.asia",
-    "netshort.com",
-    "shortmax.com",
-    "starshort.com",
-    "dramawave.com",
-    "microdrama.com",
-    "idrama.com",
-    "flextv.com",
-    "stardusttv.com",
-    "dramabite.com",
-    "shotshort.com",
-    "dramapops.com",
-    "shortwave.com",
-    "kalostv.com",
-    "dreameshort.com",
-    # CDNs genericos
-    "akamaized.net",
-    "cloudfront.net",
-    "fastly.net",
+    "dramaboxdb.com", "dramabos.asia",
+    "netshort.com", "shortmax.com", "starshort.com",
+    "dramawave.com", "microdrama.com", "idrama.com",
+    "flextv.com", "stardusttv.com", "dramabite.com",
+    "shotshort.com", "dramapops.com", "shortwave.com",
+    "kalostv.com", "dreameshort.com",
+    "akamaized.net", "cloudfront.net", "fastly.net",
 ]
-
-# Headers que NO se reenvian al CDN
-SKIP_REQUEST_HEADERS = {
-    "host", "content-length", "transfer-encoding",
-    "connection", "upgrade-insecure-requests",
-}
 
 # Headers que NO se devuelven al cliente
 SKIP_RESPONSE_HEADERS = {
     "transfer-encoding", "connection", "keep-alive",
-    "content-encoding",  # Flask/requests maneja esto
+    "content-encoding", "x-cache", "via",
+    "x-amz-cf-id", "x-amz-cf-pop", "x-amz-request-id",
+}
+
+# Mapa CDN → Referer que acepta ese CDN
+REFERER_MAP = {
+    "goodreels.com":         "https://goodshort.app/",
+    "farsunpteltd.com":      "https://flickreels.net/",
+    "farsunpteltd.net":      "https://flickreels.net/",
+    "flickreels.net":        "https://flickreels.net/",
+    "flickreels.com":        "https://flickreels.net/",
+    "crazymaplestudios.com": "https://www.reelshort.com/",
+    "dramaboxdb.com":        "https://www.dramabox.com/",
+    "dramabos.asia":         "https://www.dramabox.com/",
 }
 
 
 def _is_allowed(url: str) -> bool:
-    """Verifica que la URL pertenece a un dominio permitido."""
     try:
         from urllib.parse import urlparse
         host = urlparse(url).netloc.lower().lstrip("www.")
@@ -71,32 +66,52 @@ def _is_allowed(url: str) -> bool:
         return False
 
 
-def _get_referer(url: str) -> str:
-    """Determina el Referer correcto segun el dominio del CDN."""
-    referer_map = {
-        "goodreels.com":          "https://goodshort.dramafren.org/",
-        "farsunpteltd.com":       "https://flickreels.dramafren.org/",
-        "farsunpteltd.net":       "https://flickreels.dramafren.org/",
-        "flickreels.net":         "https://flickreels.dramafren.org/",
-        "flickreels.com":         "https://flickreels.dramafren.org/",
-        "crazymaplestudios.com":  "https://reelshort.dramafren.org/",
-        "dramaboxdb.com":         "https://dramabox.dramafren.org/",
-        "dramabos.asia":          "https://dramabox.dramafren.org/",
+def _get_headers(target_url: str) -> dict:
+    """Construye los headers correctos para el CDN destino."""
+    from urllib.parse import urlparse
+    host = urlparse(target_url).netloc.lower().lstrip("www.")
+
+    referer = "https://goodshort.app/"
+    for domain, ref in REFERER_MAP.items():
+        if host == domain or host.endswith("." + domain):
+            referer = ref
+            break
+
+    return {
+        "User-Agent":         UA,
+        "Accept":             "*/*",
+        "Accept-Language":    "es-ES,es;q=0.9,en;q=0.8",
+        "Accept-Encoding":    "identity",
+        "Referer":            referer,
+        "Origin":             referer.rstrip("/"),
+        "Sec-Ch-Ua":          '"Chromium";v="124","Google Chrome";v="124"',
+        "Sec-Ch-Ua-Mobile":   "?0",
+        "Sec-Ch-Ua-Platform": '"Windows"',
+        "Sec-Fetch-Dest":     "empty",
+        "Sec-Fetch-Mode":     "cors",
+        "Sec-Fetch-Site":     "cross-site",
+        "Cache-Control":      "no-cache",
+        "Pragma":             "no-cache",
     }
-    try:
-        from urllib.parse import urlparse
-        host = urlparse(url).netloc.lower().lstrip("www.")
-        for domain, referer in referer_map.items():
-            if host == domain or host.endswith("." + domain):
-                return referer
-    except Exception:
-        pass
-    return "https://goodshort.dramafren.org/"
+
+
+def _rewrite_m3u8(content: str, base_url: str) -> str:
+    """Reescribe URLs del m3u8 para que pasen por este proxy."""
+    lines = content.splitlines()
+    result = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            seg_url = stripped if stripped.startswith("http") else urljoin(base_url, stripped)
+            result.append(f"{PROXY_BASE}{seg_url}")
+        else:
+            result.append(line)
+    return "\n".join(result)
 
 
 @app.route("/proxy")
+@app.route("/proxy/m3u8")
 def proxy():
-    # Obtener y decodificar la URL destino
     raw = request.args.get("url", "").strip()
     if not raw:
         abort(400, "Falta el parametro ?url=")
@@ -105,24 +120,10 @@ def proxy():
     if not target_url.startswith("http"):
         abort(400, "URL invalida")
 
-    # Verificar dominio permitido
     if not _is_allowed(target_url):
         abort(403, "Dominio no permitido")
 
-    # Construir headers para la peticion al CDN
-    referer = _get_referer(target_url)
-    headers = {
-        "User-Agent":      UA,
-        "Accept":          "*/*",
-        "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
-        "Referer":         referer,
-        "Origin":          referer.rstrip("/"),
-        "Sec-Fetch-Dest":  "empty",
-        "Sec-Fetch-Mode":  "cors",
-        "Sec-Fetch-Site":  "cross-site",
-    }
-
-    # Reenviar headers del cliente que sean utiles (Range para video seeking)
+    headers = _get_headers(target_url)
     for key, value in request.headers:
         if key.lower() in ("range", "if-range"):
             headers[key] = value
@@ -137,36 +138,33 @@ def proxy():
             allow_redirects=True,
         )
     except requests.exceptions.Timeout:
-        abort(504, "Timeout al conectar con el CDN")
+        abort(504, "Timeout")
     except requests.exceptions.ConnectionError as e:
         abort(502, f"Error de conexion: {e}")
     except Exception as e:
-        abort(500, f"Error interno: {e}")
+        abort(500, f"Error: {e}")
 
-    # Construir headers de respuesta
     resp_headers = {}
     for key, value in resp.headers.items():
         if key.lower() not in SKIP_RESPONSE_HEADERS:
             resp_headers[key] = value
 
-    # CORS - necesario para reproductores web
-    resp_headers["Access-Control-Allow-Origin"]  = "*"
-    resp_headers["Access-Control-Allow-Headers"] = "Range, Content-Type"
+    resp_headers["Access-Control-Allow-Origin"]   = "*"
+    resp_headers["Access-Control-Allow-Headers"]  = "Range, Content-Type"
     resp_headers["Access-Control-Expose-Headers"] = "Content-Length, Content-Range"
 
     content_type = resp.headers.get("Content-Type", "application/octet-stream")
+    is_m3u8 = "mpegurl" in content_type.lower() or ".m3u8" in target_url.split("?")[0]
 
-    # Para m3u8: reescribir URLs internas para que tambien pasen por el proxy
-    if "mpegurl" in content_type.lower() or target_url.endswith(".m3u8"):
+    if is_m3u8:
         content = resp.content.decode("utf-8", errors="replace")
         content = _rewrite_m3u8(content, target_url)
-        resp_headers["Content-Type"] = "application/vnd.apple.mpegurl"
+        resp_headers["Content-Type"]   = "application/vnd.apple.mpegurl"
         resp_headers["Content-Length"] = str(len(content.encode("utf-8")))
         return Response(content, status=resp.status_code, headers=resp_headers)
 
-    # Para otros contenidos (segmentos .ts, mp4): stream directo
     def generate():
-        received = 0
+        received  = 0
         max_bytes = MAX_SIZE_MB * 1024 * 1024
         for chunk in resp.iter_content(chunk_size=65536):
             if chunk:
@@ -183,39 +181,9 @@ def proxy():
     )
 
 
-@app.route("/proxy/m3u8")
-def proxy_m3u8():
-    """Alias para compatibilidad con URLs tipo /proxy/m3u8?url=..."""
-    return proxy()
-
-
-def _rewrite_m3u8(content: str, base_url: str) -> str:
-    """
-    Reescribe las URLs dentro de un archivo m3u8 para que pasen por este proxy.
-    Maneja URLs absolutas y relativas.
-    """
-    from urllib.parse import urljoin
-    lines = content.splitlines()
-    result = []
-    for line in lines:
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#"):
-            # Es una URL de segmento o sub-playlist
-            if stripped.startswith("http"):
-                seg_url = stripped
-            else:
-                # URL relativa → convertir a absoluta
-                seg_url = urljoin(base_url, stripped)
-            # Envolver en este proxy
-            result.append(f"http://localhost:{PORT}/proxy?url={seg_url}")
-        else:
-            result.append(line)
-    return "\n".join(result)
-
-
 @app.route("/health")
 def health():
-    return {"status": "ok", "port": PORT}, 200
+    return {"status": "ok", "proxy_base": PROXY_BASE}, 200
 
 
 @app.after_request
@@ -225,19 +193,7 @@ def add_cors(response):
 
 
 if __name__ == "__main__":
-    import urllib3, os
+    import urllib3
     urllib3.disable_warnings()
-    PORT = int(os.environ.get("PORT", PORT))
-    print()
-    print("=" * 55)
-    print("  MI PROXY - Reverse Proxy para Video Streams")
-    print("=" * 55)
-    print(f"  URL base: http://localhost:{PORT}/proxy?url=")
-    print(f"  Ejemplo:")
-    print(f"  http://localhost:{PORT}/proxy?url=https://cdn.example.com/video.m3u8")
-    print()
-    print(f"  Dominios permitidos: {len(ALLOWED_DOMAINS)}")
-    print(f"  Timeout: {TIMEOUT}s  |  Max: {MAX_SIZE_MB}MB")
-    print("=" * 55)
-    print()
+    print(f"\n  Proxy corriendo en: {PROXY_BASE}")
     app.run(host=HOST, port=PORT, debug=False, threaded=True, use_reloader=False)
